@@ -1,7 +1,7 @@
 # Real client IP in signing audit events (MAD fork)
 
 Branch `fix/real-client-ip` (this repo) + branch `sign/real-client-ip` (hetzner repo).
-Written 2026-12-03. **Only sign-dev runs this (since 2026-12-04, see Dev rehearsal); prod does not.** Every step below that touches mad1 is a
+Written 2026-12-03. **Only sign-dev runs this (since 2026-12-04, see Dev rehearsal); prod does not.** The prod cut-over was rehearsed on restored copies on 2026-12-04 and the final compose files are committed (hetzner `sign/cutover-files`); see step 3 and "Prod cut-over rehearsal". Every step below that touches mad1 is a
 production change and needs Mike's yes first (dev-then-prod).
 
 ## The fault
@@ -112,22 +112,24 @@ Observed with `docker ps` / `docker inspect` on 2026-12-03:
 | `sign-dev-app` | `ghcr.io/astrocodecat/documenso-mad:b471eed32a8cf29e5ff01c581b116d17c70a1a48` | 2.21.1 | `sha256:796d529d3ebc19d3ab617a94689e016bc68efbe0dfba605f27e5314146244ee1` |
 
 So the fix reaches prod only by moving `sign` and `sign-trumps` onto the fork image. That is also
-an upgrade 2.19.0 to 2.21.1 with Prisma migrations, and it drops the Typed-tab patch: both prod
-composes overmount `signature-pad-dialog-CdndjNv_.js`, a 2.19.0 chunk that does not exist in the
-fork image. The committed `mad` branch still defaults to Draw; the Typed default exists only as
-uncommitted work in the main checkout (`packages/ui/primitives/signature-pad/signature-pad.tsx`).
-Land that on `mad` first, or accept Draw as the default.
+an upgrade 2.19.0 to 2.21.1 with two additive Prisma migrations, and it drops the Typed-tab patch:
+both prod composes overmount `signature-pad-dialog-CdndjNv_.js`, a 2.19.0 chunk that does not
+exist in the fork image.
 
-Also: prod pins `:latest`. A routine `docker compose pull` there could change version
-unannounced; pin by digest whatever is decided.
+**Resolved 2026-12-04:** the Typed default is on `mad` (`f299fd482`, image digest
+`sha256:49f9e5ca…`, see "Typed default on the fork"), and hetzner branch `sign/cutover-files`
+(`97c56f9`) holds the final compose files: image pinned by that digest (no more `:latest`), the
+chunk mount removed, `NEXT_PRIVATE_INTERNAL_WEBAPP_URL` added to `sign`, sign-up closure, trust
+flag and strip labels kept. Their diff against the live files on mad1 is exactly those lines
+plus comments, and `docker compose config -q` passes on mad1 against a scratch copy.
 
 ## Deploy sequence (each step: do, verify, undo)
 
 Deploys on mad1 are copy-based: `/srv/devgit/sign`, `/srv/devgit/sign-dev`,
-`/srv/devgit/sign-trumps` are standalone directories (not git checkouts), and
-`/srv/devgit/hetzner` on mad1 is 124 commits behind origin, so copy from a local checkout of the
-merged hetzner branch, not from mad1's checkout. Before each copy, `cp` the live file to
-`<file>.bak-<date>-realip`.
+`/srv/devgit/sign-trumps` are standalone directories (not git checkouts). Copy from a local
+checkout of hetzner branch `sign/cutover-files` (or main once it is merged), never from mad1's
+own `/srv/devgit/hetzner`, which need not carry the branch. Before each copy, `cp -p` the live
+file to `<file>.bak-<date>-cutover` (steps 1 and 2 below used `-realip`).
 
 ### 1. Merge and build the image
 
@@ -175,51 +177,170 @@ old image the first envelope would show `10.10.0.x` too, which is what makes thi
 Undo: `docker compose up -d app` with `IMAGE_TAG=b471eed32a8cf29e5ff01c581b116d17c70a1a48`
 (digest `sha256:796d529d…`), and restore the compose backup.
 
-### 3. Traefik (prod routing: network change, ask first)
+### 3. Prod cut-over: corrected order (2026-12-04, after the rehearsal below)
+
+Supersedes the earlier steps 3 to 5 (Traefik, then each instance with a dump to the Mac and hand
+edits). Copy only the committed files from hetzner branch `sign/cutover-files` (`97c56f9`, or
+main once merged); nothing is edited on mad1. Customer-facing and a network change: Mike's yes
+first. Pick a quiet window: check the last hour of `"DocumentAuditLog"` on both instances, since
+anyone mid-signing must reload.
+
+**3.1 Traefik file first** (from a checkout of the branch):
 
 ```bash
-scp traefik/dynamic/sign-realip.yml mad1:/srv/traefik/dynamic/   # watched, hot-reloads
-ssh mad1 'docker logs --since 2m traefik 2>&1 | grep -i error'     # expect nothing
+scp traefik/dynamic/sign-realip.yml mad1:/srv/traefik/dynamic/      # watched, hot-reloads
+ssh mad1 'docker logs --since 2m traefik 2>&1 | grep -i error'        # expect nothing
+curl -sI https://sign.mad.sg/ | head -1; curl -sI https://sign.trumps.sg/ | head -1   # still 302
 ```
 
-Nothing new becomes reachable: the new routers match a subset of the same hosts, on the same
-entrypoint, behind the same `default-access`. With the old app this step changes nothing visible
-(2.19.0 still reads `X-Forwarded-For` first). Verify `https://sign.mad.sg/` and
-`https://sign.trumps.sg/` still answer 302, and the direct-origin forged probe still gets 403.
-Undo: `ssh mad1 rm /srv/traefik/dynamic/sign-realip.yml` (only after step 4's labels are
-removed, or those routers lose their middleware).
+With the old app this changes nothing visible. The labels that reference
+`strip-cf-connecting-ip@file` must not go live before this file.
 
-### 4. Prod sign.mad.sg (customer-facing, ask first)
+**3.2 Per instance, sign first, then sign-trumps.** On mad1 (`I=sign`, then `I=sign-trumps`):
 
 ```bash
-ssh mad1 'docker exec sign-db pg_dump -U documenso -Fc documenso' > sign-pre-realip-<date>.dump
-# compose: branch version, plus image -> ghcr.io/astrocodecat/documenso-mad@sha256:<digest>,
-# and remove the signature-pad-dialog-CdndjNv_.js mount (2.19.0 only)
-cd /srv/devgit/sign && docker compose pull app && docker compose up -d app
-docker logs -f sign-app     # migrations, then healthy
+cd /srv/devgit/$I
+cp -p docker-compose.yml docker-compose.yml.bak-$(date +%Y%m%d)-cutover
+docker image inspect --format '{{.Id}}' documenso/documenso@sha256:a0592ef8edbc8d74e5e236d9c2dffb3fc4f0104a3ea1c52baaae4673799d8d91   # undo image is local
+docker image inspect --format '{{.Id}}' ghcr.io/astrocodecat/documenso-mad@sha256:49f9e5ca73c3c35d6b3c9bd6693e6fb856b099bb41d814e4cd35e67fbe347aca  # present (sign-dev uses it): no pull in the outage
+docker compose stop app                                # ~10 s (the app ignores SIGTERM; compose waits 10 s)
+/srv/devgit/hetzner/backup/sign-db-backup.sh           # dumps BOTH DBs, verifies, copies to the NAS; ~15 s
+ls /srv/backups/sign/$I/ | sort | tail -1              # note the pre-cut-over dump name for the undo
+# from the Mac: scp <branch>/$I/docker-compose.yml mad1:/srv/devgit/$I/docker-compose.yml
+docker compose up -d app                               # migrations ~2 s, app ready ~15 s
+docker logs sign-app 2>&1 | grep -iE 'migration|error'   # (sign-trumps-app) expect the two migrations below
+docker inspect --format '{{.State.Health.Status}} {{.Image}}' sign-app   # healthy sha256:49f9e5ca…
 ```
 
-Verify from outside, as a signer would:
-1. On a phone on mobile data, open `https://sign.mad.sg/cdn-cgi/trace` and note `ip=`
-   (the address Cloudflare sees).
-2. Sign a throwaway envelope on that phone.
-3. `"DocumentAuditLog"."ipAddress"` for that envelope must equal that `ip=` and must not be in a
-   Cloudflare range.
-4. Forge check over WireGuard: request a signing page of a test envelope with
-   `curl -k -H 'Host: sign.mad.sg' -H 'CF-Connecting-IP: 203.0.113.9' https://10.10.0.1/sign/<token>`;
-   the audit row must show the WireGuard address, never `203.0.113.9`.
+`sign-db-backup.sh` on mad1 was byte-identical to `origin/main` on 2026-12-04 (md5 `aef7fb87ad24…`).
+It reads the database containers only, so it runs fine with the app stopped. The dump taken
+with the app stopped holds every signature up to the switch; nothing lands on the Mac.
 
-Undo: restore `docker-compose.yml.bak-<date>-realip` (image
-`documenso/documenso@sha256:a0592ef8edbc8d74e5e236d9c2dffb3fc4f0104a3ea1c52baaae4673799d8d91`,
-no flag, no strip label) and `docker compose up -d app`. To undo only the IP behaviour, delete
-the env line and recreate. The 2.21.1 migrations are forward-only: if 2.19.0 will not start on
-the migrated database, the full undo is `pg_restore --clean` of the dump, which loses anything
-signed after the switch.
+**3.3 Verify from outside** (each instance):
 
-### 5. Prod sign.trumps.sg
+1. `https://<host>/signup` answers 302 to `/signin`; `docker exec <app> printenv NEXT_PUBLIC_DISABLE_SIGNUP` is `true`.
+2. A signing page opens: a throwaway envelope's link through Cloudflare, and the dialog opens on **Type**.
+3. Real IP: on a phone on mobile data open `https://<host>/cdn-cgi/trace`, note `ip=`, sign the
+   throwaway envelope on that phone; `"DocumentAuditLog"."ipAddress"` for it must equal that `ip=`
+   and not be a Cloudflare range.
+4. Forged header over WireGuard is ignored:
+   `curl -k -H 'Host: <host>' -H 'CF-Connecting-IP: 203.0.113.9' https://10.10.0.1/sign/<test token>`;
+   the audit row shows the WireGuard address, never `203.0.113.9`.
+5. The throwaway envelope reaches COMPLETED (seal job; on `sign` this now runs over the loopback
+   `NEXT_PRIVATE_INTERNAL_WEBAPP_URL`), and its certificate page still carries the MAD / Trumps logo.
 
-Same as step 4 with `sign-trumps-db` / `/srv/devgit/sign-trumps` / host `sign.trumps.sg`. Same
-undo digest (`a0592ef8…`). Its compose also carries the Typed-tab patch mount to remove.
+**3.4 Mail jobs, report mode only.** Run both esign notifiers once without `--send` (paths and
+flags per `~/.claude/skills/esign/SKILL.md`; the launchd jobs are `sg.mad.esign-notify` and
+`sg.trumps.esign-notify`) and compare with a report-mode run taken just before the cut-over.
+Expect the same plan (on 2026-12-04 both reported nothing due).
+
+**Expected outage per instance** (from the timed rehearsal): stop ~10 s + backup ~15 s + start
+~16 s to ready. Prod's healthcheck runs every 30 s and Traefik routes only a healthy container,
+so the first passing probe lands ~30 s after start: **about 1 minute of 404/526 per instance**,
+plus however long the copy step takes by hand. The rehearsal used a 5 s interval; with prod's
+30 s it is unmeasured but bounded by one interval.
+
+### Undo, per instance
+
+**A. Image swap (the normal undo, rehearsed for both instances):**
+
+```bash
+cd /srv/devgit/$I
+cp -p docker-compose.yml.bak-<date>-cutover docker-compose.yml
+docker compose up -d app        # ~10 s stop + ~30 s to healthy
+```
+
+This brings back upstream 2.19.0 with the Typed-tab chunk mount, no trust flag and no strip
+label. 🔴 `sign`'s `.bak` names `documenso/documenso:latest`: check first that the local tag is
+still `a0592ef8…` (`docker image inspect --format '{{.Id}}' documenso/documenso:latest`), and
+never `docker compose pull` before this undo. sign-trumps' `.bak` is pinned by digest. 2.19.0
+starts on the migrated schema ("No pending migrations", no errors) and serves sign-in, signing
+pages and signed PDFs, so nothing signed after the switch is lost. The two new tables and
+`Session.isEmbed` stay behind, unused; a later re-upgrade sees its migrations already applied.
+
+**B. Data restore (last resort only; loses everything signed after the switch):**
+
+```bash
+cd /srv/devgit/$I
+docker compose stop app
+docker exec <db> psql -U documenso -d postgres -c 'DROP DATABASE documenso WITH (FORCE)'
+docker exec <db> psql -U documenso -d postgres -c 'CREATE DATABASE documenso OWNER documenso'
+docker exec -i <db> pg_restore -U documenso -d documenso --no-owner --exit-on-error \
+  < /srv/backups/sign/$I/<pre-cut-over dump>
+cp -p docker-compose.yml.bak-<date>-cutover docker-compose.yml && docker compose up -d app
+```
+
+(`<db>` = `sign-db` / `sign-trumps-db`.) 🔴 **Not `pg_restore --clean`.** Rehearsed on the migrated
+`sign` copy it exits 1 with 7 errors: the new `EmbedSignature` table's foreign key stops
+`"Organisation"` and its type being dropped, so that table keeps its post-switch rows and the
+new table survives. Drop and recreate the database instead (rehearsed: rc 0 in ~3 s, 164
+migrations, the old image then serves every probe).
+
+**Traefik:** `ssh mad1 rm /srv/traefik/dynamic/sign-realip.yml`, only after BOTH instances are
+back on their `.bak` compose (the new labels reference its middleware).
+
+## Prod cut-over rehearsal 2026-12-04 (throwaway copies on mad1)
+
+Nothing live was touched: `sign-app`, `sign-db`, `sign-trumps-app`, `sign-trumps-db` and Traefik
+were only read (`docker inspect` with named fields, the compose files, env NAMES). No email
+could leave: each copy ran on its own `docker network create --internal rehearse-<instance>`
+(no published ports, no Traefik network or labels; an egress probe to `https://1.1.1.1` failed
+with curl rc 7), and prod has no SMTP configured. Secrets went from the live `.env` into the
+containers by compose interpolation (`--env-file /srv/devgit/<instance>/.env`) and were never
+printed; signing tokens were read from the throwaway databases into shell variables and only
+HTTP status, content type and size were printed.
+
+Method (scripts `gen.py` and `rehearse.sh`, kept in the session scratchpad, not committed):
+`postgres:15` restored from the newest dump (`sign-2026-12-03-210154.dump`, 38.5 MB;
+`sign-trumps-2026-12-03-210157.dump`, 35.5 MB; `pg_restore` rc 0 in 3 s, no errors, 164
+migrations). The app services were generated from the LIVE compose (baseline) and the committed
+`sign/cutover-files` compose (target), with only the container name, network and DB host
+changed and labels dropped. `NEXT_PUBLIC_WEBAPP_URL` was left as the real host. GETs came from
+a `curlimages/curl` container on the private network. The pending token picked is the signer
+whose turn it is (no unsigned signer earlier in the order), plus one still waiting its turn.
+
+| Step | sign | sign-trumps |
+|---|---|---|
+| Restored data (DOCUMENT envelopes) | 8 PENDING, 25 COMPLETED, 8 CANCELLED | 3 PENDING, 7 COMPLETED, 11 CANCELLED |
+| Baseline 2.19.0 (`a0592ef8…`), up to healthy | 16.0 s, "No pending migrations" | 15.9 s, same |
+| Stop app | 10.3 s | 10.5 s |
+| Target fork (`49f9e5ca…`), up to healthy | 16.0 s | 16.0 s |
+| Migrations applied by the target | `20260922002212_add_auth_handoff`, `20261019120000_add_embed_signature` (1 step each, finished) | same two |
+| Rollback: 2.19.0 on the migrated DB | healthy in 16.5 s, "No pending migrations", 0 error lines | healthy in 16.0 s, same |
+| `pg_restore --clean` undo | **rc 1, 7 errors** (see Undo B) | not run |
+| Drop + create + restore undo | rc 0, 3.2 s | rc 0, 3.1 s, old image then healthy in 16.0 s |
+
+Health times are to the first passing probe at a 5 s interval (prod uses 30 s). Apps listen
+after ~15 s; migrations take about two seconds of that.
+
+GETs, identical on baseline, target and rollback unless shown:
+
+| GET | sign | sign-trumps |
+|---|---|---|
+| `/signin` | 200 html (27 KB; 29 KB on the fork) | 200 html (same) |
+| `/signup` | 302 | 302 |
+| `/sign/<pending, next to sign>` | 200 html (~120 KB) | 200 html (~126 KB) |
+| `/sign/<pending, waiting turn>` | 302 to `/sign/<token>/waiting` | 200 (that envelope is not in sequential order) |
+| `/api/files/token/<completed token>/envelopeItem/<id>/download/signed` | 200 `application/pdf`, starts `%PDF`, 1,096,542 bytes | 200 `application/pdf`, `%PDF`, 1,833,661 bytes |
+| `/sign/<completed token>` | 302 | 302 |
+
+Teardown: `docker ps -a | grep -c rehearse` = 0, and no `rehearse` network or volume remains.
+
+Correction found by the rehearsal: an earlier probe picked a pending token by envelope date
+alone, landed on the second signer of a two-signer envelope and got 302 `/waiting` from the fork
+against 200 from 2.19.0. Picking the same recipient on both images gives the same answer on
+both; the difference was the test, not the image.
+
+**Not proven by the rehearsal:**
+
+- Signing and sealing on the fork against a prod copy (no envelope was signed; sealing needs the
+  timestamp authorities, which the private network blocks). Proven on sign-dev only.
+- Prod's 30 s healthcheck interval, so the outage figure is an estimate bounded by one interval.
+- Cloudflare-sourced traffic through `sign-realip.yml` (first exercised in step 3.3).
+- `sign-db-backup.sh` under the outage (not run here: it writes to the NAS). Its 2026-12-03 19:50
+  run took 14 s for both instances, NAS copies included.
+- Startup mutates the database on every start ("Migrating deleted account service account …",
+  both images); seen on all runs and harmless on the copies, noted because it is a write.
 
 ## Dev rehearsal 2026-12-04
 
