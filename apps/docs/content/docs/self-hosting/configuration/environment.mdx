@@ -101,6 +101,27 @@ internal hosts, for example when delivering to a service on your own network:
 NEXT_PRIVATE_WEBHOOK_SSRF_BYPASS_HOSTS="hooks.internal.example,10.0.0.5"
 ```
 
+### Client IP behind Cloudflare
+
+| Variable                              | Default | Description                                                        |
+| ------------------------------------- | ------- | ------------------------------------------------------------------ |
+| `NEXT_PRIVATE_TRUST_CF_CONNECTING_IP` | -       | Set to `true` to use `CF-Connecting-IP` as the client IP address    |
+
+The client IP address is recorded in audit logs and signing certificates and is
+used for rate limiting. By default it is read from `X-Forwarded-For` (then
+`X-Real-IP`, `X-Client-IP`, `CF-Connecting-IP`, `True-Client-IP`). When
+Cloudflare sits in front of a reverse proxy that rewrites `X-Forwarded-For`,
+that yields a Cloudflare edge address instead of the visitor's.
+
+With `NEXT_PRIVATE_TRUST_CF_CONNECTING_IP="true"` (exactly that value), a valid
+IPv4 or IPv6 address in `CF-Connecting-IP` takes precedence. A missing or
+malformed value falls back to the default order.
+
+Only enable this when every request that carries the header has passed through
+Cloudflare: restrict the origin to Cloudflare's IP ranges or strip the header
+from any other source. Otherwise a client can choose the IP address that is
+recorded against their signature.
+
 ---
 
 ## Email Configuration

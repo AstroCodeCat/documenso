@@ -28,6 +28,8 @@ declare namespace NodeJS {
 
     NEXT_PRIVATE_LOGGER_FILE_PATH?: string;
 
+    NEXT_PRIVATE_TRUST_CF_CONNECTING_IP?: string;
+
     NEXT_PRIVATE_STRIPE_API_KEY: string;
     NEXT_PRIVATE_STRIPE_WEBHOOK_SECRET: string;
 
