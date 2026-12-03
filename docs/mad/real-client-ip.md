@@ -1,7 +1,7 @@
 # Real client IP in signing audit events (MAD fork)
 
 Branch `fix/real-client-ip` (this repo) + branch `sign/real-client-ip` (hetzner repo).
-Written 2026-12-03. **Nothing here is deployed.** Every step below that touches mad1 is a
+Written 2026-12-03. **Only sign-dev runs this (since 2026-12-04, see Dev rehearsal); prod does not.** Every step below that touches mad1 is a
 production change and needs Mike's yes first (dev-then-prod).
 
 ## The fault
@@ -220,6 +220,58 @@ signed after the switch.
 
 Same as step 4 with `sign-trumps-db` / `/srv/devgit/sign-trumps` / host `sign.trumps.sg`. Same
 undo digest (`a0592ef8…`). Its compose also carries the Typed-tab patch mount to remove.
+
+## Dev rehearsal 2026-12-04
+
+Done on sign-dev only (vpn-only). sign-app, sign-db, sign-trumps-* and Traefik were not touched.
+No email left the box: dev has no SMTP env (the mailer falls back to `127.0.0.1:2500`), envelopes were
+created with `distributionMethod: NONE` to `@example.invalid` addresses, and the completion-email jobs
+failed in the app log with `getaddrinfo ENOTFOUND 127.0.0.1:2500`.
+
+1. **Image.** `mad` fast-forwarded `b471eed32` → `fec62355d` (pure ff, pushed as
+   `git push origin fec62355d:mad`). Run `47190132240` ("MAD image") succeeded in about 11 min.
+   `ghcr.io/astrocodecat/documenso-mad:fec62355dcbebb1ad5913b735e8653c6fe35493c`, index digest
+   `sha256:f7c246d92225606d7a33a05f6db9b8aa3a27a86e71ac9507b4034473265bc738`.
+2. **Deploy.** On mad1, `/srv/devgit/sign-dev/.env` and `docker-compose.yml` backed up as
+   `*.bak-20261204-realip`. `IMAGE_TAG` in `.env` set to the full sha (only that line changed).
+   `NEXT_PRIVATE_TRUST_CF_CONNECTING_IP: "true"` added under `NEXT_PUBLIC_DISABLE_SIGNUP` in the app
+   environment. `docker compose pull app && docker compose up -d app` → healthy; "No pending
+   migrations" (dev was already on 2.21.1). `docker inspect`: image `sha256:f7c246d9…`,
+   `printenv NEXT_PRIVATE_TRUST_CF_CONNECTING_IP` → `true`.
+3. **Test.** Two envelopes created through the API with `esign send --no-evidence`
+   (`ESIGN_CONF` → a dev conf in a scratch dir, token from 1Password `Documenso Signing Dev`), one
+   signer each at `realip-{cf,control}@example.invalid`. Each signed end to end in headless Chromium
+   (Playwright, `--host-resolver-rules=MAP sign-dev.mad1.madcats.sg 10.10.0.1`): open link, click the
+   signature field, Type tab, Next, Complete, Sign, landed on `/sign/<token>/complete`. The first
+   context set `extraHTTPHeaders: {"CF-Connecting-IP": "203.0.113.7"}` on every request; the control
+   set none. The Mac reaches 10.10.0.1 through the home router's WireGuard peer, so the real source
+   seen by Traefik is `10.10.0.2` (the same address as all 224 earlier dev audit rows).
+
+   `"DocumentAuditLog"` on `sign-dev-db`, read-only, per envelope and IP:
+
+   | Envelope | Title | ipAddress | Rows | Event types |
+   | --- | --- | --- | --- | --- |
+   | `envelope_bwkrwvscrikwwlea` | DEV realip test cf 2026-12-04 | `203.0.113.7` | 6 | OPENED, VIEWED ×2, FIELD_INSERTED, RECIPIENT_COMPLETED, DOCUMENT_COMPLETED |
+   | | | `10.10.0.2` | 3 | CREATED, FIELD_CREATED, SENT (API calls from the Mac, no header) |
+   | | | null | 1 | FIELDS_AUTO_INSERTED (system) |
+   | `envelope_xfzvtkzuilreyvth` | DEV realip test control 2026-12-04 | `10.10.0.2` | 8 | every event incl. OPENED, VIEWED, FIELD_INSERTED, RECIPIENT_COMPLETED, DOCUMENT_COMPLETED |
+   | | | null | 1 | FIELDS_AUTO_INSERTED (system) |
+
+   No row on either envelope carries a Cloudflare address. The sealed PDF's certificate page agrees:
+   `pdftotext` shows `203.0.113.7` (7×) for the header envelope and only `10.10.0.2` for the control.
+4. **Sealing.** Both envelopes reached `COMPLETED` within seconds of signing on the new image
+   (`completedAt` 2026-12-03 20:10:23 and 20:10:48 UTC), and the downloaded PDFs are the sealed copies.
+5. **Left running.** sign-dev stays on `fec62355d` with the flag on.
+   **Undo:** on mad1, `cd /srv/devgit/sign-dev && cp -p .env.bak-20261204-realip .env &&
+   cp -p docker-compose.yml.bak-20261204-realip docker-compose.yml && docker compose up -d app`
+   (back to `b471eed3…`, digest `sha256:796d529d…`, no flag). Reverting `mad` itself:
+   `git revert fec62355d` on `mad` and push (rebuilds `:mad`; nothing running changes until recreated).
+
+Not proven by this rehearsal: the prod half. Prod still runs upstream 2.19.0, the Traefik
+`sign-realip.yml` strip/route split is untested on mad1, and Cloudflare-sourced traffic (a real
+`CF-Connecting-IP` set by the edge) was not exercised, since dev is not behind Cloudflare.
+Playwright note: the worktree's own Playwright 1.56.1 (Chromium 1194) crashes at launch on this
+macOS; the run used `~/gitdev/docview/node_modules/playwright` (Chromium 1234), never the shared Canary.
 
 ## Not done
 
