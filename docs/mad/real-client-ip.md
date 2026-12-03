@@ -277,3 +277,51 @@ macOS; the run used `~/gitdev/docview/node_modules/playwright` (Chromium 1234), 
 
 - Authenticated origin pulls (closes the "another Cloudflare tenant" residual).
 - Existing 1807 rows keep the edge address; there is no way to recover the real IP for them.
+
+## Typed default on the fork, dev 2026-12-04
+
+Mike's decision (Telegram 5712, 25 Nov): keep typed, draw and upload as signature methods,
+with **typed as the default tab**. Prod (upstream 2.19.0) does this with a patched chunk,
+`hetzner/sign/patches/signature-pad-dialog-CdndjNv_.js`, mounted into the container. The fork
+now does it in source, so moving prod onto this image lets that mount go.
+
+- **Commit:** `f299fd482` on `mad` (fast-forward on `fec62355d`), touching only
+  `packages/ui/primitives/signature-pad/signature-pad.tsx`. The opening tab, when nothing is
+  signed yet, is now text before draw. The tab list renders Type, Draw, Upload. Re-opening a
+  field that already holds a signature still lands on that signature's tab (unchanged first
+  pass). `tsc --noEmit -p packages/ui` passed.
+- **Why the component and not a setting:** every signer path (sign link, envelope signer,
+  direct template, embed v0/v1, multisign) reaches `SignaturePad` / `SignaturePadDialog` with
+  only three on/off flags (`typed/draw/uploadSignatureEnabled`, from document or template
+  meta). Team and organisation settings (`extractTeamSignatureSettings`) only enable or disable
+  types. Nothing reads an order or a default, so the only setting that would make typed the
+  default is switching draw off, which goes against the decision.
+- **Image:** `ghcr.io/astrocodecat/documenso-mad:f299fd482464d04ccc2ed267bfa781192da94bc4`,
+  digest `sha256:49f9e5ca73c3c35d6b3c9bd6693e6fb856b099bb41d814e4cd35e67fbe347aca`, built by
+  "MAD image" run 47195663594. It carries the real-client-IP change too.
+- **Deployed to sign-dev only:** `IMAGE_TAG` set in `/srv/devgit/sign-dev/.env` (backup
+  `.env.bak-20261204-typed`, keys unchanged); `NEXT_PRIVATE_TRUST_CF_CONNECTING_IP` and
+  `NEXT_PUBLIC_DISABLE_SIGNUP` still read `true` (they live in the compose file).
+  Prod containers untouched.
+- **Control (old image `fec62355d`), so the check can fail:** envelope
+  `envelope_emuefwwbftvtfwad`, the signature dialog opened on **Draw** (tabs Draw, Type, Upload).
+  Left PENDING on dev.
+- **Proof on the new image**, docview's Playwright Chromium, `CF-Connecting-IP: 203.0.113.9`:
+
+  | Viewport | Envelope | Dialog tabs (selected first) | Result |
+  |---|---|---|---|
+  | 1440×900 | `envelope_eruzludyyyombeyh` | **Type**, Draw, Upload | COMPLETED 20:34:15 UTC |
+  | 390×844 mobile | `envelope_meynacfbbywnsbdh` | **Type**, Draw, Upload | COMPLETED 20:35:12 UTC |
+
+  The Type tab opens pre-filled with the recipient's name. The DB holds
+  `Signature.typedSignature = 'Dev Typed Tester'` with no image for both, so the typed path was used.
+  Audit rows `DOCUMENT_VIEWED`, `OPENED`, `FIELD_INSERTED`, `RECIPIENT_COMPLETED` and `COMPLETED` all carry
+  `203.0.113.9`, while the API calls made without the header (`DOCUMENT_CREATED`, `FIELD_CREATED`,
+  `DOCUMENT_SENT`) carry the WireGuard client `10.10.0.2`. Both changes are proven together in one image.
+- **Undo (dev):** `cd /srv/devgit/sign-dev && cp .env.bak-20261204-typed .env && docker compose up -d app`
+  (back to `fec62355d`, digest `sha256:f7c246d9…c738`).
+- **Branches:** this note lives on `fix/real-client-ip`. `mad` (`f299fd482`) and this branch each sit
+  one commit past `fec62355d` (code there, docs here). It was kept off `mad` because every push to
+  `mad` rebuilds the image and would move the branch head off the deployed sha.
+- **Not done:** prod. Moving `sign.mad.sg` / `sign.trumps.sg` onto this image (and dropping the
+  patched-chunk mount) is the customer-facing step and needs Mike's yes.
